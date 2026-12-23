@@ -1,0 +1,183 @@
+package com.dripwatch.app.detection
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Converts discrete droplet timestamps into clinically meaningful infusion metrics:
+ * drops/min (gtt/min), mL/h, infused volume, estimated remaining time, interval stability,
+ * and alert status (normal / too fast / too slow / stalled).
+ */
+class DripRateCalculator(
+    private val maxStoredTimestamps: Int = 20,
+    private val windowIntervals: Int = 8
+) {
+    private val dropTimestamps = ArrayDeque<Long>()
+    private var totalDrops: Int = 0
+    private var sessionStartMs: Long? = null
+
+    fun reset() {
+        dropTimestamps.clear()
+        totalDrops = 0
+        sessionStartMs = null
+    }
+
+    fun recordDrop(timestampMs: Long) {
+        if (sessionStartMs == null) {
+            sessionStartMs = timestampMs
+        }
+        // Ignore out-of-order timestamps
+        val prev = dropTimestamps.lastOrNull()
+        if (prev != null && timestampMs <= prev) return
+
+        dropTimestamps.addLast(timestampMs)
+        while (dropTimestamps.size > maxStoredTimestamps) {
+            dropTimestamps.removeFirst()
+        }
+        totalDrops++
+    }
+
+    fun computeMetrics(
+        nowMs: Long,
+        config: DetectionConfig,
+        isPaused: Boolean = false,
+        isCalibrating: Boolean = false,
+        isCameraShaking: Boolean = false
+    ): DripMetrics {
+        val lastDropMs = dropTimestamps.lastOrNull()
+        val secondsSinceLastDrop = lastDropMs?.let { max(0f, (nowMs - it) / 1000f) }
+        val dropFactor = config.dropFactor.coerceAtLeast(1)
+        val infusedVolumeMl = totalDrops.toFloat() / dropFactor
+
+        // Build recent valid inter-drop intervals
+        val maxValidIntervalMs = max(config.stallTimeoutSec * 1000L, 25_000L)
+        val intervals = mutableListOf<Long>()
+        if (dropTimestamps.size >= 2) {
+            val list = dropTimestamps.toList()
+            for (i in 1 until list.size) {
+                val delta = list[i] - list[i - 1]
+                if (delta in 120L..maxValidIntervalMs) {
+                    intervals.add(delta)
+                }
+            }
+        }
+        val recentIntervals = if (intervals.size > windowIntervals) {
+            intervals.takeLast(windowIntervals)
+        } else {
+            intervals
+        }
+
+        val lastIntervalMs = recentIntervals.lastOrNull()
+        val robustIntervalMs = computeRobustIntervalMs(recentIntervals)
+        val dropsPerMinute = if (robustIntervalMs != null && robustIntervalMs > 0f) {
+            (60_000f / robustIntervalMs).coerceIn(0f, 360f)
+        } else {
+            0f
+        }
+        val mlPerHour = dropsPerMinute * 60f / dropFactor
+
+        val estimatedRemainingMinutes = if (config.remainingVolumeMl > 0f && mlPerHour > 0.5f) {
+            val remainingMl = max(0f, config.remainingVolumeMl - infusedVolumeMl)
+            (remainingMl / mlPerHour) * 60f
+        } else {
+            null
+        }
+
+        val stabilityScore = computeStabilityScore(recentIntervals, robustIntervalMs)
+
+        val status = resolveStatus(
+            isPaused = isPaused,
+            isCalibrating = isCalibrating,
+            isCameraShaking = isCameraShaking,
+            secondsSinceLastDrop = secondsSinceLastDrop,
+            dropsPerMinute = dropsPerMinute,
+            hasRate = robustIntervalMs != null,
+            config = config
+        )
+
+        return DripMetrics(
+            dropsPerMinute = dropsPerMinute,
+            mlPerHour = mlPerHour,
+            totalDrops = totalDrops,
+            infusedVolumeMl = infusedVolumeMl,
+            estimatedRemainingMinutes = estimatedRemainingMinutes,
+            lastIntervalMs = lastIntervalMs,
+            stabilityScore = stabilityScore,
+            status = status,
+            secondsSinceLastDrop = secondsSinceLastDrop
+        )
+    }
+
+    /**
+     * Computes an outlier-resistant interval estimate using median-filtered trimmed averaging.
+     * Rejects single missed-drop (~2x) or split-pulse (~0.5x) outliers cleanly.
+     */
+    internal fun computeRobustIntervalMs(intervals: List<Long>): Float? {
+        if (intervals.isEmpty()) return null
+        if (intervals.size == 1) return intervals[0].toFloat()
+
+        val sorted = intervals.sorted()
+        val median = if (sorted.size % 2 == 1) {
+            sorted[sorted.size / 2].toFloat()
+        } else {
+            (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) * 0.5f
+        }
+
+        if (intervals.size <= 3) {
+            return median
+        }
+
+        // Keep intervals within [0.55 * median, 1.55 * median] to discard missed-drop 2x gaps
+        val inliers = intervals.filter { it >= median * 0.55f && it <= median * 1.55f }
+        if (inliers.isEmpty()) return median
+
+        // Recency-weighted mean over inliers for fast response to rate adjustments
+        var weightedSum = 0f
+        var weightTotal = 0f
+        inliers.forEachIndexed { idx, value ->
+            val w = (idx + 1).toFloat()
+            weightedSum += value * w
+            weightTotal += w
+        }
+        return weightedSum / weightTotal
+    }
+
+    private fun computeStabilityScore(intervals: List<Long>, centerMs: Float?): Float {
+        if (intervals.size < 3 || centerMs == null || centerMs <= 0f) return 0f
+        val avgRelativeDev = intervals
+            .map { abs(it - centerMs) / centerMs }
+            .average()
+            .toFloat()
+        // 0% deviation -> 1.0 stability; >= 40% deviation -> 0.0 stability
+        return (1f - avgRelativeDev / 0.40f).coerceIn(0f, 1f)
+    }
+
+    private fun resolveStatus(
+        isPaused: Boolean,
+        isCalibrating: Boolean,
+        isCameraShaking: Boolean,
+        secondsSinceLastDrop: Float?,
+        dropsPerMinute: Float,
+        hasRate: Boolean,
+        config: DetectionConfig
+    ): MonitorStatus {
+        if (isPaused) return MonitorStatus.PAUSED
+        if (isCalibrating) return MonitorStatus.CALIBRATING
+        if (isCameraShaking) return MonitorStatus.UNSTABLE_CAMERA
+
+        if (secondsSinceLastDrop != null && secondsSinceLastDrop >= config.stallTimeoutSec) {
+            return MonitorStatus.STALLED
+        }
+        if (!hasRate) {
+            return MonitorStatus.WAITING
+        }
+
+        val roundedRate = dropsPerMinute.roundToInt()
+        return when {
+            roundedRate > config.targetMaxRate -> MonitorStatus.TOO_FAST
+            roundedRate < config.targetMinRate -> MonitorStatus.TOO_SLOW
+            else -> MonitorStatus.NORMAL
+        }
+    }
+}
