@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,18 +26,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -130,6 +135,7 @@ fun DripMonitorScreen(
                 isTorchEnabled = uiState.isTorchEnabled,
                 linearZoom = uiState.linearZoom,
                 resetTrigger = analyzerResetCounter,
+                unlockTrigger = uiState.unlockTrigger,
                 onFrameAnalyzed = viewModel::onCameraFrameAnalyzed,
                 modifier = Modifier.fillMaxSize()
             )
@@ -140,12 +146,13 @@ fun DripMonitorScreen(
             )
         }
 
-        // 2. Interactive ROI targeting overlay
+        // 2. Interactive ROI targeting overlay (locked against accidental touches during shake lock)
         if (hasCameraPermission || uiState.isSimulationMode) {
             RoiOverlay(
                 roi = uiState.roi,
                 status = uiState.metrics.status,
                 dropFlashCounter = uiState.dropFlashCounter,
+                isLocked = uiState.isShakeLocked,
                 isSimulationMode = uiState.isSimulationMode,
                 simulatedRate = uiState.simulatedTargetRate,
                 onRoiChanged = viewModel::updateRoi,
@@ -176,10 +183,39 @@ fun DripMonitorScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Quick toggle for Shake Auto-Lock (or tap to unlock when locked)
+                    HudIconButton(
+                        onClick = {
+                            if (uiState.isShakeLocked) {
+                                viewModel.unlockShakeLock()
+                            } else {
+                                viewModel.toggleShakeAutoLock()
+                            }
+                        },
+                        active = uiState.config.enableShakeAutoLock || uiState.isShakeLocked,
+                        activeColor = if (uiState.isShakeLocked) AmberWarn else CyanAccent
+                    ) {
+                        Icon(
+                            imageVector = if (uiState.config.enableShakeAutoLock || uiState.isShakeLocked) {
+                                Icons.Rounded.Lock
+                            } else {
+                                Icons.Rounded.LockOpen
+                            },
+                            contentDescription = "抖动自动锁定",
+                            tint = when {
+                                uiState.isShakeLocked -> AmberWarn
+                                uiState.config.enableShakeAutoLock -> CyanAccent
+                                else -> SlateMuted
+                            },
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
                     if (!uiState.isSimulationMode && hasCameraPermission) {
                         HudIconButton(
                             onClick = { viewModel.toggleTorch() },
-                            active = uiState.isTorchEnabled
+                            active = uiState.isTorchEnabled,
+                            activeColor = AmberWarn
                         ) {
                             Icon(
                                 imageVector = if (uiState.isTorchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
@@ -222,22 +258,44 @@ fun DripMonitorScreen(
                 }
             }
 
-            // Alignment helper tip
+            // Alignment helper tip + simulated shake test trigger
             if (hasCameraPermission || uiState.isSimulationMode) {
-                Text(
-                    text = if (uiState.isSimulationMode) {
-                        "演示模式：已启用合成液滴信号（点右上角烧瓶图标切回实景摄像头）"
-                    } else {
-                        "拖动检测框对准滴管液滴下落区，拖动右下圆点可调大小"
-                    },
-                    color = IceText.copy(alpha = 0.85f),
-                    fontSize = 11.sp,
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.50f))
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                )
+                Row(
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = when {
+                            uiState.isShakeLocked -> "检测框与读数已锁定，防止抖动误触发"
+                            uiState.isSimulationMode -> "演示模式：合成液滴信号运行中"
+                            else -> "拖动检测框对准滴管液滴下落区，右下圆点调大小"
+                        },
+                        color = if (uiState.isShakeLocked) AmberWarn else IceText.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+
+                    if (uiState.isSimulationMode && !uiState.isPaused) {
+                        FilledTonalButton(
+                            onClick = { viewModel.triggerSimulatedShake() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Vibration,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(text = "测试抖动", fontSize = 11.sp)
+                        }
+                    }
+                }
             }
         }
 
@@ -253,12 +311,26 @@ fun DripMonitorScreen(
                     .background(HudSurface)
                     .border(
                         width = 1.dp,
-                        color = Color.White.copy(alpha = 0.10f),
+                        color = if (uiState.isShakeLocked) {
+                            AmberWarn.copy(alpha = 0.55f)
+                        } else {
+                            Color.White.copy(alpha = 0.10f)
+                        },
                         shape = RoundedCornerShape(22.dp)
                     )
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Active Shake Auto-Lock Banner with stability recovery bar & manual unlock
+                if (uiState.isShakeLocked) {
+                    ShakeAutoLockBanner(
+                        autoUnlockEnabled = uiState.config.shakeLockAutoUnlock,
+                        settleSeconds = uiState.config.shakeSettleSeconds,
+                        settleProgress = uiState.shakeSettleProgress,
+                        onUnlock = { viewModel.unlockShakeLock() }
+                    )
+                }
+
                 // Hero metrics: Drops/min and mL/h
                 MetricsHeroRow(
                     metrics = uiState.metrics,
@@ -387,6 +459,93 @@ fun DripMonitorScreen(
 }
 
 @Composable
+private fun ShakeAutoLockBanner(
+    autoUnlockEnabled: Boolean,
+    settleSeconds: Float,
+    settleProgress: Float,
+    onUnlock: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(AmberWarn.copy(alpha = 0.14f))
+            .border(1.dp, AmberWarn.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = AmberWarn,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column {
+                    Text(
+                        text = "抖动已自动锁定",
+                        color = AmberWarn,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val subtitle = when {
+                        !autoUnlockEnabled -> "稳住手机后点击右侧按钮手动解锁"
+                        settleProgress > 0.02f -> {
+                            val remain = (settleSeconds * (1f - settleProgress)).coerceAtLeast(0.1f)
+                            String.format(Locale.US, "画面已稳定，约 %.1f 秒后自动恢复", remain)
+                        }
+                        else -> "请稳住手机，保持稳定后将自动解锁"
+                    }
+                    Text(
+                        text = subtitle,
+                        color = IceText.copy(alpha = 0.85f),
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            Button(
+                onClick = onUnlock,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmberWarn,
+                    contentColor = ObsidianBg
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.height(32.dp),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = "立即解锁",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        if (autoUnlockEnabled) {
+            LinearProgressIndicator(
+                progress = { settleProgress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = AmberWarn,
+                trackColor = Color.White.copy(alpha = 0.14f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun StatusPill(
     status: MonitorStatus,
     isSimulation: Boolean
@@ -399,6 +558,7 @@ private fun StatusPill(
         MonitorStatus.TOO_SLOW -> "提醒：滴速过慢" to AmberWarn
         MonitorStatus.STALLED -> "报警：疑似停滴/滴完" to CoralAlert
         MonitorStatus.UNSTABLE_CAMERA -> "画面抖动，请稳住手机" to AmberWarn
+        MonitorStatus.SHAKE_LOCKED -> "抖动已自动锁定" to AmberWarn
         MonitorStatus.PAUSED -> "监测已暂停" to SlateMuted
     }
 
@@ -411,12 +571,21 @@ private fun StatusPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(color)
-        )
+        if (status == MonitorStatus.SHAKE_LOCKED) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(13.dp)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        }
         Text(
             text = if (isSimulation) "[模拟] $label" else label,
             color = IceText,
@@ -430,6 +599,7 @@ private fun StatusPill(
 private fun HudIconButton(
     onClick: () -> Unit,
     active: Boolean = false,
+    activeColor: Color = CyanAccent,
     content: @Composable () -> Unit
 ) {
     IconButton(
@@ -438,11 +608,11 @@ private fun HudIconButton(
             .size(38.dp)
             .clip(CircleShape)
             .background(
-                if (active) CyanAccent.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.55f)
+                if (active) activeColor.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.55f)
             )
             .border(
                 width = 1.dp,
-                color = if (active) CyanAccent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
+                color = if (active) activeColor.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
                 shape = CircleShape
             )
     ) {
@@ -460,7 +630,7 @@ private fun MetricsHeroRow(
     val rateColor = when (metrics.status) {
         MonitorStatus.NORMAL -> EmeraldOk
         MonitorStatus.TOO_FAST, MonitorStatus.STALLED -> CoralAlert
-        MonitorStatus.TOO_SLOW -> AmberWarn
+        MonitorStatus.TOO_SLOW, MonitorStatus.SHAKE_LOCKED -> AmberWarn
         else -> IceText
     }
     val rateText = if (metrics.dropsPerMinute > 0.1f) {

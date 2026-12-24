@@ -50,7 +50,15 @@ data class DetectionConfig(
     /** Audible beep on alert conditions. */
     val enableSoundAlert: Boolean = true,
     /** Haptic/vibration feedback on alert conditions. */
-    val enableVibration: Boolean = true
+    val enableVibration: Boolean = true,
+    /** Automatically lock detection & ROI when camera shake is detected. */
+    val enableShakeAutoLock: Boolean = true,
+    /** Automatically unlock and recalibrate once the camera stays steady for [shakeSettleSeconds]. */
+    val shakeLockAutoUnlock: Boolean = true,
+    /** Continuous steady duration (seconds) required before auto-unlocking from shake lock. */
+    val shakeSettleSeconds: Float = 2.0f,
+    /** Shake trigger sensitivity: 0.1 = only strong bumps lock, 0.95 = slight hand tremor locks. */
+    val shakeSensitivity: Float = 0.55f
 )
 
 enum class MonitorStatus {
@@ -61,6 +69,7 @@ enum class MonitorStatus {
     TOO_SLOW,
     STALLED,
     UNSTABLE_CAMERA,
+    SHAKE_LOCKED,
     PAUSED
 }
 
@@ -71,7 +80,9 @@ data class FrameAnalysisResult(
     val adaptiveThreshold: Float,
     val dropDetected: Boolean,
     val isCameraShaking: Boolean,
-    val isCalibrating: Boolean
+    val isCalibrating: Boolean,
+    val isShakeLocked: Boolean = false,
+    val shakeSettleProgress: Float = 0f
 )
 
 data class WaveformSample(

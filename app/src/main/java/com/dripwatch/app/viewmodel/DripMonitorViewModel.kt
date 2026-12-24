@@ -32,6 +32,9 @@ data class DripMonitorUiState(
     val linearZoom: Float = 0f,
     val fps: Int = 0,
     val dropFlashCounter: Int = 0,
+    val isShakeLocked: Boolean = false,
+    val shakeSettleProgress: Float = 0f,
+    val unlockTrigger: Int = 0,
     val isSimulationMode: Boolean = false,
     val simulatedTargetRate: Int = 45,
     val isSettingsOpen: Boolean = false
@@ -53,6 +56,19 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
     @Volatile
     private var lastFrameShaking: Boolean = false
 
+    @Volatile
+    private var lastFrameShakeLocked: Boolean = false
+
+    // Simulation mode shake lock state
+    @Volatile
+    private var simShakeLocked: Boolean = false
+
+    @Volatile
+    private var simStableSinceMs: Long? = null
+
+    @Volatile
+    private var simShakeBurstFrames: Int = 0
+
     private var simulationJob: Job? = null
 
     init {
@@ -63,14 +79,16 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                 val state = _uiState.value
                 if (!state.isPaused) {
                     val now = SystemClock.elapsedRealtime()
+                    val locked = if (state.isSimulationMode) simShakeLocked else lastFrameShakeLocked
                     val updated = rateCalculator.computeMetrics(
                         nowMs = now,
                         config = state.config,
                         isPaused = false,
                         isCalibrating = if (state.isSimulationMode) false else lastFrameCalibrating,
-                        isCameraShaking = if (state.isSimulationMode) false else lastFrameShaking
+                        isCameraShaking = if (state.isSimulationMode) simShakeBurstFrames > 0 else lastFrameShaking,
+                        isShakeLocked = locked
                     )
-                    _uiState.update { it.copy(metrics = updated) }
+                    _uiState.update { it.copy(metrics = updated, isShakeLocked = locked) }
                     alertController.onStatusUpdated(updated.status, state.config)
                 }
             }
@@ -84,8 +102,17 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
         val current = _uiState.value
         if (current.isPaused || current.isSimulationMode) return
 
+        val wasLocked = lastFrameShakeLocked
         lastFrameCalibrating = result.isCalibrating
         lastFrameShaking = result.isCameraShaking
+        lastFrameShakeLocked = result.isShakeLocked
+
+        if (!wasLocked && result.isShakeLocked) {
+            alertController.onShakeAutoLocked(current.config)
+        } else if (wasLocked && !result.isShakeLocked) {
+            // Grant a fresh stall grace window right after unlocking
+            rateCalculator.notifyResumed(result.timestampMs)
+        }
 
         var dropIncrement = 0
         if (result.dropDetected) {
@@ -97,7 +124,7 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
             energy = result.roiEnergy,
             threshold = result.adaptiveThreshold,
             isDrop = result.dropDetected,
-            isShaking = result.isCameraShaking
+            isShaking = result.isCameraShaking || result.isShakeLocked
         )
         val snapshot = synchronized(waveformBuffer) {
             if (waveformBuffer.size >= MAX_WAVEFORM_SAMPLES) {
@@ -112,7 +139,8 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
             config = current.config,
             isPaused = false,
             isCalibrating = result.isCalibrating,
-            isCameraShaking = result.isCameraShaking
+            isCameraShaking = result.isCameraShaking,
+            isShakeLocked = result.isShakeLocked
         )
 
         _uiState.update { state ->
@@ -120,10 +148,69 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                 metrics = metrics,
                 waveform = snapshot,
                 fps = fps,
-                dropFlashCounter = state.dropFlashCounter + dropIncrement
+                dropFlashCounter = state.dropFlashCounter + dropIncrement,
+                isShakeLocked = result.isShakeLocked,
+                shakeSettleProgress = result.shakeSettleProgress
             )
         }
         alertController.onStatusUpdated(metrics.status, current.config)
+    }
+
+    /**
+     * Manually unlocks an active shake auto-lock and resumes monitoring with fresh stall grace.
+     */
+    fun unlockShakeLock() {
+        val now = SystemClock.elapsedRealtime()
+        lastFrameShakeLocked = false
+        simShakeLocked = false
+        simStableSinceMs = null
+        simShakeBurstFrames = 0
+        rateCalculator.notifyResumed(now)
+
+        _uiState.update { state ->
+            val metrics = rateCalculator.computeMetrics(
+                nowMs = now,
+                config = state.config,
+                isPaused = state.isPaused,
+                isCalibrating = !state.isSimulationMode,
+                isCameraShaking = false,
+                isShakeLocked = false
+            )
+            state.copy(
+                metrics = metrics,
+                isShakeLocked = false,
+                shakeSettleProgress = 0f,
+                unlockTrigger = state.unlockTrigger + 1
+            )
+        }
+    }
+
+    /**
+     * Toggles the shake auto-lock feature on/off directly from the HUD or settings.
+     */
+    fun toggleShakeAutoLock() {
+        val nextEnabled = !_uiState.value.config.enableShakeAutoLock
+        if (!nextEnabled && _uiState.value.isShakeLocked) {
+            unlockShakeLock()
+        }
+        updateConfig { it.copy(enableShakeAutoLock = nextEnabled) }
+    }
+
+    /**
+     * Triggers a simulated shake bump in Simulation Mode so users can test shake auto-lock directly.
+     */
+    fun triggerSimulatedShake() {
+        val state = _uiState.value
+        if (!state.isSimulationMode || state.isPaused) return
+        simShakeBurstFrames = 14
+        if (state.config.enableShakeAutoLock) {
+            if (!simShakeLocked) {
+                alertController.onShakeAutoLocked(state.config)
+            }
+            simShakeLocked = true
+            simStableSinceMs = null
+            _uiState.update { it.copy(isShakeLocked = true, shakeSettleProgress = 0f) }
+        }
     }
 
     /**
@@ -132,6 +219,9 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
     fun recordManualDrop() {
         val state = _uiState.value
         if (state.isPaused) return
+        if (state.isShakeLocked) {
+            unlockShakeLock()
+        }
         val now = SystemClock.elapsedRealtime()
         rateCalculator.recordDrop(now)
         lastFrameCalibrating = false
@@ -140,7 +230,8 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
             config = state.config,
             isPaused = false,
             isCalibrating = false,
-            isCameraShaking = false
+            isCameraShaking = false,
+            isShakeLocked = false
         )
         _uiState.update {
             it.copy(
@@ -151,22 +242,31 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun updateRoi(newRoi: NormalizedRect) {
+        if (_uiState.value.isShakeLocked) return
         _uiState.update { it.copy(roi = newRoi.clamped()) }
     }
 
     fun resetRoiToDefault() {
+        if (_uiState.value.isShakeLocked) {
+            unlockShakeLock()
+        }
         _uiState.update { it.copy(roi = NormalizedRect.DEFAULT_DRIP_CHAMBER) }
     }
 
     fun togglePause() {
         _uiState.update { state ->
             val nextPaused = !state.isPaused
+            val now = SystemClock.elapsedRealtime()
+            if (!nextPaused) {
+                rateCalculator.notifyResumed(now)
+            }
             val metrics = rateCalculator.computeMetrics(
-                nowMs = SystemClock.elapsedRealtime(),
+                nowMs = now,
                 config = state.config,
                 isPaused = nextPaused,
                 isCalibrating = lastFrameCalibrating,
-                isCameraShaking = false
+                isCameraShaking = false,
+                isShakeLocked = if (nextPaused) false else state.isShakeLocked
             )
             state.copy(isPaused = nextPaused, metrics = metrics)
         }
@@ -177,6 +277,10 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
         synchronized(waveformBuffer) { waveformBuffer.clear() }
         lastFrameCalibrating = !_uiState.value.isSimulationMode
         lastFrameShaking = false
+        lastFrameShakeLocked = false
+        simShakeLocked = false
+        simStableSinceMs = null
+        simShakeBurstFrames = 0
         _uiState.update { state ->
             state.copy(
                 metrics = DripMetrics(
@@ -185,7 +289,9 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                     else MonitorStatus.CALIBRATING
                 ),
                 waveform = emptyList(),
-                dropFlashCounter = 0
+                dropFlashCounter = 0,
+                isShakeLocked = false,
+                shakeSettleProgress = 0f
             )
         }
     }
@@ -201,14 +307,28 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
     fun updateConfig(transform: (DetectionConfig) -> DetectionConfig) {
         _uiState.update { state ->
             val updatedConfig = transform(state.config)
+            val stillLocked = if (!updatedConfig.enableShakeAutoLock) {
+                lastFrameShakeLocked = false
+                simShakeLocked = false
+                simStableSinceMs = null
+                false
+            } else {
+                state.isShakeLocked
+            }
             val metrics = rateCalculator.computeMetrics(
                 nowMs = SystemClock.elapsedRealtime(),
                 config = updatedConfig,
                 isPaused = state.isPaused,
                 isCalibrating = if (state.isSimulationMode) false else lastFrameCalibrating,
-                isCameraShaking = if (state.isSimulationMode) false else lastFrameShaking
+                isCameraShaking = if (state.isSimulationMode) simShakeBurstFrames > 0 else lastFrameShaking,
+                isShakeLocked = stillLocked
             )
-            state.copy(config = updatedConfig, metrics = metrics)
+            state.copy(
+                config = updatedConfig,
+                metrics = metrics,
+                isShakeLocked = stillLocked,
+                shakeSettleProgress = if (stillLocked) state.shakeSettleProgress else 0f
+            )
         }
     }
 
@@ -224,6 +344,10 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
         synchronized(waveformBuffer) { waveformBuffer.clear() }
         lastFrameCalibrating = !nextSim
         lastFrameShaking = false
+        lastFrameShakeLocked = false
+        simShakeLocked = false
+        simStableSinceMs = null
+        simShakeBurstFrames = 0
 
         _uiState.update {
             it.copy(
@@ -232,7 +356,9 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                     status = if (nextSim) MonitorStatus.WAITING else MonitorStatus.CALIBRATING
                 ),
                 waveform = emptyList(),
-                fps = if (nextSim) 30 else 0
+                fps = if (nextSim) 30 else 0,
+                isShakeLocked = false,
+                shakeSettleProgress = 0f
             )
         }
 
@@ -258,8 +384,32 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                 if (state.isPaused) continue
 
                 val now = SystemClock.elapsedRealtime()
+                val threshold = 13.0f - state.config.sensitivity * 6.0f
+                val shakingNow = simShakeBurstFrames > 0
+                if (simShakeBurstFrames > 0) {
+                    simShakeBurstFrames--
+                }
+
+                var settleProgress = 0f
+                if (simShakeLocked) {
+                    if (shakingNow) {
+                        simStableSinceMs = null
+                    } else if (state.config.shakeLockAutoUnlock) {
+                        val started = simStableSinceMs ?: now.also { simStableSinceMs = it }
+                        val requiredMs = (state.config.shakeSettleSeconds * 1000f).toLong().coerceAtLeast(500L)
+                        val elapsed = (now - started).coerceAtLeast(0L)
+                        settleProgress = (elapsed.toFloat() / requiredMs.toFloat()).coerceIn(0f, 1f)
+                        if (elapsed >= requiredMs) {
+                            simShakeLocked = false
+                            simStableSinceMs = null
+                            rateCalculator.notifyResumed(now)
+                            nextDropAtMs = now + 500L
+                        }
+                    }
+                }
+
                 var dropNow = false
-                if (now >= nextDropAtMs) {
+                if (!simShakeLocked && !shakingNow && now >= nextDropAtMs) {
                     dropNow = true
                     pulseRemainingFrames = 3
                     rateCalculator.recordDrop(now)
@@ -270,8 +420,8 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
 
                 phase += 0.25f
                 val baselineNoise = 1.6f + 0.4f * sin(phase) + Random.nextFloat() * 0.6f
-                val threshold = 13.0f - state.config.sensitivity * 6.0f
                 val energy = when {
+                    shakingNow -> threshold + 9f + Random.nextFloat() * 7f
                     dropNow -> threshold + 12f + Random.nextFloat() * 4f
                     pulseRemainingFrames > 0 -> {
                         pulseRemainingFrames--
@@ -284,7 +434,7 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                     energy = energy,
                     threshold = threshold,
                     isDrop = dropNow,
-                    isShaking = false
+                    isShaking = shakingNow || simShakeLocked
                 )
                 val snapshot = synchronized(waveformBuffer) {
                     if (waveformBuffer.size >= MAX_WAVEFORM_SAMPLES) {
@@ -299,7 +449,8 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                     config = state.config,
                     isPaused = false,
                     isCalibrating = false,
-                    isCameraShaking = false
+                    isCameraShaking = shakingNow,
+                    isShakeLocked = simShakeLocked
                 )
 
                 _uiState.update {
@@ -307,7 +458,9 @@ class DripMonitorViewModel(application: Application) : AndroidViewModel(applicat
                         metrics = metrics,
                         waveform = snapshot,
                         fps = 30,
-                        dropFlashCounter = it.dropFlashCounter + if (dropNow) 1 else 0
+                        dropFlashCounter = it.dropFlashCounter + if (dropNow) 1 else 0,
+                        isShakeLocked = simShakeLocked,
+                        shakeSettleProgress = settleProgress
                     )
                 }
                 alertController.onStatusUpdated(metrics.status, state.config)

@@ -7,7 +7,7 @@ import kotlin.math.roundToInt
 /**
  * Converts discrete droplet timestamps into clinically meaningful infusion metrics:
  * drops/min (gtt/min), mL/h, infused volume, estimated remaining time, interval stability,
- * and alert status (normal / too fast / too slow / stalled).
+ * and alert status (normal / too fast / too slow / stalled / shake-locked).
  */
 class DripRateCalculator(
     private val maxStoredTimestamps: Int = 20,
@@ -16,18 +16,27 @@ class DripRateCalculator(
     private val dropTimestamps = ArrayDeque<Long>()
     private var totalDrops: Int = 0
     private var sessionStartMs: Long? = null
+    private var stallGraceStartMs: Long? = null
 
     fun reset() {
         dropTimestamps.clear()
         totalDrops = 0
         sessionStartMs = null
+        stallGraceStartMs = null
+    }
+
+    /**
+     * Grants a fresh stall-detection grace window after resuming from pause or shake auto-lock
+     * so repositioning the camera does not immediately trigger a false stall alarm.
+     */
+    fun notifyResumed(nowMs: Long) {
+        stallGraceStartMs = nowMs
     }
 
     fun recordDrop(timestampMs: Long) {
         if (sessionStartMs == null) {
             sessionStartMs = timestampMs
         }
-        // Ignore out-of-order timestamps
         val prev = dropTimestamps.lastOrNull()
         if (prev != null && timestampMs <= prev) return
 
@@ -36,6 +45,7 @@ class DripRateCalculator(
             dropTimestamps.removeFirst()
         }
         totalDrops++
+        stallGraceStartMs = null
     }
 
     fun computeMetrics(
@@ -43,10 +53,18 @@ class DripRateCalculator(
         config: DetectionConfig,
         isPaused: Boolean = false,
         isCalibrating: Boolean = false,
-        isCameraShaking: Boolean = false
+        isCameraShaking: Boolean = false,
+        isShakeLocked: Boolean = false
     ): DripMetrics {
         val lastDropMs = dropTimestamps.lastOrNull()
         val secondsSinceLastDrop = lastDropMs?.let { max(0f, (nowMs - it) / 1000f) }
+        val effectiveStallAnchorMs = if (lastDropMs != null && stallGraceStartMs != null) {
+            max(lastDropMs, stallGraceStartMs!!)
+        } else {
+            lastDropMs
+        }
+        val secondsForStallCheck = effectiveStallAnchorMs?.let { max(0f, (nowMs - it) / 1000f) }
+
         val dropFactor = config.dropFactor.coerceAtLeast(1)
         val infusedVolumeMl = totalDrops.toFloat() / dropFactor
 
@@ -88,9 +106,10 @@ class DripRateCalculator(
 
         val status = resolveStatus(
             isPaused = isPaused,
+            isShakeLocked = isShakeLocked,
             isCalibrating = isCalibrating,
             isCameraShaking = isCameraShaking,
-            secondsSinceLastDrop = secondsSinceLastDrop,
+            secondsForStallCheck = secondsForStallCheck,
             dropsPerMinute = dropsPerMinute,
             hasRate = robustIntervalMs != null,
             config = config
@@ -109,10 +128,6 @@ class DripRateCalculator(
         )
     }
 
-    /**
-     * Computes an outlier-resistant interval estimate using median-filtered trimmed averaging.
-     * Rejects single missed-drop (~2x) or split-pulse (~0.5x) outliers cleanly.
-     */
     internal fun computeRobustIntervalMs(intervals: List<Long>): Float? {
         if (intervals.isEmpty()) return null
         if (intervals.size == 1) return intervals[0].toFloat()
@@ -128,11 +143,9 @@ class DripRateCalculator(
             return median
         }
 
-        // Keep intervals within [0.55 * median, 1.55 * median] to discard missed-drop 2x gaps
         val inliers = intervals.filter { it >= median * 0.55f && it <= median * 1.55f }
         if (inliers.isEmpty()) return median
 
-        // Recency-weighted mean over inliers for fast response to rate adjustments
         var weightedSum = 0f
         var weightTotal = 0f
         inliers.forEachIndexed { idx, value ->
@@ -149,24 +162,25 @@ class DripRateCalculator(
             .map { abs(it - centerMs) / centerMs }
             .average()
             .toFloat()
-        // 0% deviation -> 1.0 stability; >= 40% deviation -> 0.0 stability
         return (1f - avgRelativeDev / 0.40f).coerceIn(0f, 1f)
     }
 
     private fun resolveStatus(
         isPaused: Boolean,
+        isShakeLocked: Boolean,
         isCalibrating: Boolean,
         isCameraShaking: Boolean,
-        secondsSinceLastDrop: Float?,
+        secondsForStallCheck: Float?,
         dropsPerMinute: Float,
         hasRate: Boolean,
         config: DetectionConfig
     ): MonitorStatus {
         if (isPaused) return MonitorStatus.PAUSED
+        if (isShakeLocked) return MonitorStatus.SHAKE_LOCKED
         if (isCalibrating) return MonitorStatus.CALIBRATING
         if (isCameraShaking) return MonitorStatus.UNSTABLE_CAMERA
 
-        if (secondsSinceLastDrop != null && secondsSinceLastDrop >= config.stallTimeoutSec) {
+        if (secondsForStallCheck != null && secondsForStallCheck >= config.stallTimeoutSec) {
             return MonitorStatus.STALLED
         }
         if (!hasRate) {

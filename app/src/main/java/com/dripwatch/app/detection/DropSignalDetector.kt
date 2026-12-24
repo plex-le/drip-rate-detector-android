@@ -8,8 +8,8 @@ import kotlin.math.max
  *
  * Uses an exponential moving average (EMA) background model inside the drip chamber ROI,
  * top-K% delta energy aggregation (so small transparent droplets are not diluted by a large ROI),
- * an outer-ring global motion estimator for hand-shake rejection, and an adaptive threshold
- * with hysteresis and refractory period to prevent double-counting.
+ * an outer-ring global motion estimator for camera-shake rejection & shake auto-locking,
+ * and an adaptive threshold with hysteresis and refractory period to prevent double-counting.
  */
 class DropSignalDetector(
     private val warmupFrameCount: Int = 12
@@ -19,6 +19,7 @@ class DropSignalDetector(
     private var deltaScratch: FloatArray = FloatArray(0)
 
     private var framesProcessed: Int = 0
+    private var recalibrateFramesRemaining: Int = 0
     private var noiseMean: Float = 1.5f
     private var noiseMad: Float = 0.8f
 
@@ -26,16 +27,41 @@ class DropSignalDetector(
     private var lastDropTimestampMs: Long = Long.MIN_VALUE / 4
     private var shakeCooldownUntilMs: Long = Long.MIN_VALUE / 4
 
+    // Shake auto-lock state machine
+    private var isShakeLocked: Boolean = false
+    private var consecutiveShakeFrames: Int = 0
+    private var lastShakeTimestampMs: Long = Long.MIN_VALUE / 4
+    private var stableSinceMs: Long? = null
+
     fun reset() {
         roiBackground = FloatArray(0)
         outerBackground = FloatArray(0)
         deltaScratch = FloatArray(0)
         framesProcessed = 0
+        recalibrateFramesRemaining = 0
         noiseMean = 1.5f
         noiseMad = 0.8f
         inPulse = false
         lastDropTimestampMs = Long.MIN_VALUE / 4
         shakeCooldownUntilMs = Long.MIN_VALUE / 4
+        isShakeLocked = false
+        consecutiveShakeFrames = 0
+        lastShakeTimestampMs = Long.MIN_VALUE / 4
+        stableSinceMs = null
+    }
+
+    /**
+     * Releases an active shake auto-lock manually and triggers a short background recalibration
+     * so any repositioned camera framing settles without emitting false drops.
+     */
+    fun unlockShakeLock() {
+        if (isShakeLocked) {
+            isShakeLocked = false
+            consecutiveShakeFrames = 0
+            stableSinceMs = null
+            inPulse = false
+            recalibrateFramesRemaining = POST_UNLOCK_RECALIBRATE_FRAMES
+        }
     }
 
     /**
@@ -66,9 +92,13 @@ class DropSignalDetector(
             outerBackground = outerPixels.copyOf()
             deltaScratch = FloatArray(roiPixels.size)
             framesProcessed = 1
+            recalibrateFramesRemaining = 0
             noiseMean = 1.2f
             noiseMad = 0.7f
             inPulse = false
+            isShakeLocked = false
+            consecutiveShakeFrames = 0
+            stableSinceMs = null
             return FrameAnalysisResult(
                 timestampMs = timestampMs,
                 roiEnergy = 0f,
@@ -80,7 +110,12 @@ class DropSignalDetector(
             )
         }
 
-        // 1. Measure global motion in outer reference pixels for camera-shake rejection
+        // If user disabled shake auto-lock while currently locked, release cleanly
+        if (!config.enableShakeAutoLock && isShakeLocked) {
+            unlockShakeLock()
+        }
+
+        // 1. Measure global motion in outer reference pixels for camera-shake detection
         var outerSum = 0f
         for (i in outerPixels.indices) {
             val diff = abs(outerPixels[i] - outerBackground[i])
@@ -104,8 +139,9 @@ class DropSignalDetector(
 
         framesProcessed++
 
-        // 3. Warmup / calibration phase
-        if (framesProcessed <= warmupFrameCount) {
+        // 3. Initial warmup or post-unlock recalibration phase
+        if (framesProcessed <= warmupFrameCount || recalibrateFramesRemaining > 0) {
+            if (recalibrateFramesRemaining > 0) recalibrateFramesRemaining--
             updateRoiBackground(roiPixels, WARMUP_BG_ALPHA)
             noiseMean = if (framesProcessed == 2) roiEnergy else (0.8f * noiseMean + 0.2f * roiEnergy)
             noiseMad = 0.8f * noiseMad + 0.2f * abs(roiEnergy - noiseMean)
@@ -121,15 +157,117 @@ class DropSignalDetector(
         }
 
         val threshold = computeThreshold(config)
+        val shakeThreshold = computeShakeThreshold(config)
 
-        // 4. Camera shake detection: large background motion outside the drip chamber
-        val shakeDetected = globalEnergy > SHAKE_ENERGY_THRESHOLD &&
+        // 4. Handle active Shake Auto-Lock state
+        if (isShakeLocked) {
+            // Rapidly adapt background to new resting scene while locked
+            updateRoiBackground(roiPixels, SHAKE_BG_ALPHA)
+            inPulse = false
+
+            val steadyLimit = shakeThreshold * STEADY_UNLOCK_RATIO
+            val isSteadyNow = globalEnergy <= steadyLimit
+
+            if (!isSteadyNow) {
+                stableSinceMs = null
+                return FrameAnalysisResult(
+                    timestampMs = timestampMs,
+                    roiEnergy = roiEnergy,
+                    globalEnergy = globalEnergy,
+                    adaptiveThreshold = threshold,
+                    dropDetected = false,
+                    isCameraShaking = true,
+                    isCalibrating = false,
+                    isShakeLocked = true,
+                    shakeSettleProgress = 0f
+                )
+            }
+
+            if (config.shakeLockAutoUnlock) {
+                val startedAt = stableSinceMs ?: timestampMs.also { stableSinceMs = it }
+                val requiredMs = (config.shakeSettleSeconds * 1000f).toLong().coerceAtLeast(500L)
+                val elapsed = (timestampMs - startedAt).coerceAtLeast(0L)
+                val progress = (elapsed.toFloat() / requiredMs.toFloat()).coerceIn(0f, 1f)
+
+                if (elapsed >= requiredMs) {
+                    // Camera has been steady long enough -> auto-unlock & briefly recalibrate
+                    isShakeLocked = false
+                    consecutiveShakeFrames = 0
+                    stableSinceMs = null
+                    recalibrateFramesRemaining = POST_UNLOCK_RECALIBRATE_FRAMES
+                    noiseMean = minOf(noiseMean, roiEnergy.coerceAtLeast(1.0f))
+                    return FrameAnalysisResult(
+                        timestampMs = timestampMs,
+                        roiEnergy = roiEnergy,
+                        globalEnergy = globalEnergy,
+                        adaptiveThreshold = threshold,
+                        dropDetected = false,
+                        isCameraShaking = false,
+                        isCalibrating = true,
+                        isShakeLocked = false,
+                        shakeSettleProgress = 1f
+                    )
+                }
+
+                return FrameAnalysisResult(
+                    timestampMs = timestampMs,
+                    roiEnergy = roiEnergy,
+                    globalEnergy = globalEnergy,
+                    adaptiveThreshold = threshold,
+                    dropDetected = false,
+                    isCameraShaking = false,
+                    isCalibrating = false,
+                    isShakeLocked = true,
+                    shakeSettleProgress = progress
+                )
+            }
+
+            // Manual-unlock-only mode: remain locked until user calls unlockShakeLock()
+            return FrameAnalysisResult(
+                timestampMs = timestampMs,
+                roiEnergy = roiEnergy,
+                globalEnergy = globalEnergy,
+                adaptiveThreshold = threshold,
+                dropDetected = false,
+                isCameraShaking = false,
+                isCalibrating = false,
+                isShakeLocked = true,
+                shakeSettleProgress = 0f
+            )
+        }
+
+        // 5. Camera shake detection: large background motion outside the drip chamber
+        val shakeDetected = globalEnergy > shakeThreshold &&
             roiEnergy < globalEnergy * SHAKE_DOMINANCE_RATIO
         if (shakeDetected) {
             shakeCooldownUntilMs = timestampMs + SHAKE_COOLDOWN_MS
-            // Faster background adaptation after camera movement settles
             updateRoiBackground(roiPixels, SHAKE_BG_ALPHA)
             inPulse = false
+
+            if (timestampMs - lastShakeTimestampMs <= SHAKE_BURST_WINDOW_MS) {
+                consecutiveShakeFrames++
+            } else {
+                consecutiveShakeFrames = 1
+            }
+            lastShakeTimestampMs = timestampMs
+
+            val isStrongBump = globalEnergy >= shakeThreshold * STRONG_SHAKE_MULTIPLIER
+            if (config.enableShakeAutoLock && (isStrongBump || consecutiveShakeFrames >= SHAKE_LOCK_TRIGGER_FRAMES)) {
+                isShakeLocked = true
+                stableSinceMs = null
+                return FrameAnalysisResult(
+                    timestampMs = timestampMs,
+                    roiEnergy = roiEnergy,
+                    globalEnergy = globalEnergy,
+                    adaptiveThreshold = threshold,
+                    dropDetected = false,
+                    isCameraShaking = true,
+                    isCalibrating = false,
+                    isShakeLocked = true,
+                    shakeSettleProgress = 0f
+                )
+            }
+
             return FrameAnalysisResult(
                 timestampMs = timestampMs,
                 roiEnergy = roiEnergy,
@@ -139,11 +277,13 @@ class DropSignalDetector(
                 isCameraShaking = true,
                 isCalibrating = false
             )
+        } else if (timestampMs - lastShakeTimestampMs > SHAKE_BURST_WINDOW_MS) {
+            consecutiveShakeFrames = 0
         }
 
         val inShakeCooldown = timestampMs < shakeCooldownUntilMs
 
-        // 5. Hysteresis & refractory-period droplet peak detection
+        // 6. Hysteresis & refractory-period droplet peak detection
         var dropDetected = false
         if (!inPulse) {
             val refractoryElapsed = (timestampMs - lastDropTimestampMs) >= config.refractoryPeriodMs
@@ -159,7 +299,7 @@ class DropSignalDetector(
             }
         }
 
-        // 6. Adapt background and noise floor only during quiet frames so droplets don't corrupt them
+        // 7. Adapt background and noise floor only during quiet frames so droplets don't corrupt them
         val isQuiet = !inPulse && roiEnergy < threshold * 0.72f
         if (isQuiet) {
             updateRoiBackground(roiPixels, QUIET_BG_ALPHA)
@@ -184,12 +324,16 @@ class DropSignalDetector(
 
     private fun computeThreshold(config: DetectionConfig): Float {
         val s = config.sensitivity.coerceIn(0f, 1f)
-        // High sensitivity (1.0) -> smaller sigma multiplier & lower floor
-        // Low sensitivity (0.0) -> stricter sigma multiplier & higher floor
         val sigmaK = 6.2f - s * 3.6f // 6.2 down to 2.6
         val minFloor = 13.0f - s * 8.5f // 13.0 down to 4.5
         val effectiveSpread = max(noiseMad, 0.9f)
         return max(minFloor, noiseMean + sigmaK * effectiveSpread)
+    }
+
+    private fun computeShakeThreshold(config: DetectionConfig): Float {
+        val s = config.shakeSensitivity.coerceIn(0.1f, 0.95f)
+        // High shake sensitivity (0.95) -> 5.0; default (0.55) -> 9.0; low (0.10) -> 13.5
+        return 14.5f - s * 10.0f
     }
 
     private fun updateRoiBackground(roiPixels: FloatArray, alpha: Float) {
@@ -198,10 +342,6 @@ class DropSignalDetector(
         }
     }
 
-    /**
-     * Computes the mean of the top [fraction] largest values in [values].
-     * Uses a compact top-K min-heap / partial selection or sort on small ROI patch (~400-864 elements).
-     */
     internal fun computeTopFractionMean(values: FloatArray, fraction: Float): Float {
         if (values.isEmpty()) return 0f
         val k = max(1, (values.size * fraction).toInt())
@@ -223,9 +363,13 @@ class DropSignalDetector(
         private const val SHAKE_BG_ALPHA = 0.30f
         private const val OUTER_BG_ALPHA = 0.16f
         private const val NOISE_ALPHA = 0.06f
-        private const val SHAKE_ENERGY_THRESHOLD = 9.5f
         private const val SHAKE_DOMINANCE_RATIO = 2.4f
         private const val SHAKE_COOLDOWN_MS = 320L
+        private const val SHAKE_BURST_WINDOW_MS = 300L
+        private const val SHAKE_LOCK_TRIGGER_FRAMES = 2
+        private const val STRONG_SHAKE_MULTIPLIER = 1.45f
+        private const val STEADY_UNLOCK_RATIO = 0.45f
+        private const val POST_UNLOCK_RECALIBRATE_FRAMES = 6
         private const val HYSTERESIS_RELEASE_FACTOR = 0.65f
     }
 }

@@ -25,6 +25,7 @@ class CameraDripAnalyzer(
     private val previewSizeRef = AtomicReference(0 to 0)
     private val pausedRef = AtomicBoolean(false)
     private val pendingResetRef = AtomicBoolean(false)
+    private val pendingUnlockRef = AtomicBoolean(false)
 
     // Pre-allocated sampling buffers to avoid GC pressure at 30-60 FPS
     private val roiBuffer = FloatArray(ROI_COLS * ROI_ROWS)
@@ -60,12 +61,19 @@ class CameraDripAnalyzer(
         pendingResetRef.set(true)
     }
 
+    fun requestUnlockShakeLock() {
+        pendingUnlockRef.set(true)
+    }
+
     override fun analyze(image: ImageProxy) {
         try {
             if (pausedRef.get()) return
 
             if (pendingResetRef.getAndSet(false)) {
                 detector.reset()
+                pendingUnlockRef.set(false)
+            } else if (pendingUnlockRef.getAndSet(false)) {
+                detector.unlockShakeLock()
             }
 
             val nowMs = SystemClock.elapsedRealtime()

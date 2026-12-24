@@ -39,6 +39,7 @@ fun CameraPreviewSurface(
     isTorchEnabled: Boolean,
     linearZoom: Float,
     resetTrigger: Int,
+    unlockTrigger: Int,
     onFrameAnalyzed: (FrameAnalysisResult, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -84,6 +85,12 @@ fun CameraPreviewSurface(
     LaunchedEffect(resetTrigger) {
         if (resetTrigger > 0) {
             analyzer.requestDetectorReset()
+        }
+    }
+
+    LaunchedEffect(unlockTrigger) {
+        if (unlockTrigger > 0) {
+            analyzer.requestUnlockShakeLock()
         }
     }
 

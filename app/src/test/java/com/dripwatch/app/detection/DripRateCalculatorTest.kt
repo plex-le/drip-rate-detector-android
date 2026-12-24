@@ -71,4 +71,36 @@ class DripRateCalculatorTest {
         // Stalled: 12 seconds after last drop (> 10s stall timeout)
         assertEquals(MonitorStatus.STALLED, slowCalc.computeMetrics(22_500L, config).status)
     }
+
+    @Test
+    fun shakeLockPreservesRateAndGrantsPostUnlockGraceWindow() {
+        val calc = DripRateCalculator()
+        val config = DetectionConfig(
+            dropFactor = 20,
+            targetMinRate = 40,
+            targetMaxRate = 70,
+            stallTimeoutSec = 10
+        )
+
+        // Establish steady 60 drops/min
+        listOf(1_000L, 2_000L, 3_000L, 4_000L).forEach { calc.recordDrop(it) }
+
+        // 15 seconds later, while shake-locked -> must report SHAKE_LOCKED (NOT STALLED) and keep rate
+        val lockedMetrics = calc.computeMetrics(
+            nowMs = 19_000L,
+            config = config,
+            isShakeLocked = true
+        )
+        assertEquals(MonitorStatus.SHAKE_LOCKED, lockedMetrics.status)
+        assertEquals(60f, lockedMetrics.dropsPerMinute, 1.0f)
+
+        // Right after unlocking at 19_000ms -> notifyResumed grants fresh 10s grace window
+        calc.notifyResumed(19_000L)
+        val justUnlocked = calc.computeMetrics(nowMs = 22_000L, config = config)
+        assertEquals(MonitorStatus.NORMAL, justUnlocked.status)
+
+        // If still no drops 11s after resuming -> now correctly alerts STALLED
+        val stalledLater = calc.computeMetrics(nowMs = 30_500L, config = config)
+        assertEquals(MonitorStatus.STALLED, stalledLater.status)
+    }
 }

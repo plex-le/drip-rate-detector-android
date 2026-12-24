@@ -51,12 +51,14 @@ fun RoiOverlay(
     roi: NormalizedRect,
     status: MonitorStatus,
     dropFlashCounter: Int,
+    isLocked: Boolean,
     isSimulationMode: Boolean,
     simulatedRate: Int,
     onRoiChanged: (NormalizedRect) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val currentRoi by rememberUpdatedState(roi)
+    val lockedState by rememberUpdatedState(isLocked)
     var dragMode by remember { mutableStateOf(DragMode.NONE) }
 
     // Subtle expanding pulse flash whenever a drop is detected
@@ -87,7 +89,7 @@ fun RoiOverlay(
     val frameColor = when (status) {
         MonitorStatus.NORMAL -> EmeraldOk
         MonitorStatus.TOO_FAST, MonitorStatus.STALLED -> CoralAlert
-        MonitorStatus.TOO_SLOW, MonitorStatus.UNSTABLE_CAMERA -> AmberWarn
+        MonitorStatus.TOO_SLOW, MonitorStatus.UNSTABLE_CAMERA, MonitorStatus.SHAKE_LOCKED -> AmberWarn
         else -> CyanAccent
     }
 
@@ -97,6 +99,10 @@ fun RoiOverlay(
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { offset ->
+                        if (lockedState) {
+                            dragMode = DragMode.NONE
+                            return@detectDragGestures
+                        }
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
                         val r = currentRoi
@@ -117,7 +123,7 @@ fun RoiOverlay(
                     onDragEnd = { dragMode = DragMode.NONE },
                     onDragCancel = { dragMode = DragMode.NONE },
                     onDrag = { change, dragAmount ->
-                        if (dragMode == DragMode.NONE) return@detectDragGestures
+                        if (lockedState || dragMode == DragMode.NONE) return@detectDragGestures
                         change.consume()
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
@@ -166,11 +172,18 @@ fun RoiOverlay(
                 )
             }
             clipPath(cutoutPath, clipOp = ClipOp.Difference) {
-                drawRect(color = Color.Black.copy(alpha = 0.45f))
+                drawRect(color = Color.Black.copy(alpha = if (isLocked) 0.56f else 0.45f))
             }
 
-            // 2. Drop detection flash glow inside ROI border
-            if (pulseAlpha.value > 0.01f) {
+            // 2. Locked tint or drop detection flash glow inside ROI border
+            if (isLocked) {
+                drawRoundRect(
+                    color = AmberWarn.copy(alpha = 0.12f),
+                    topLeft = Offset(left, top),
+                    size = Size(width, height),
+                    cornerRadius = CornerRadius(14.dp.toPx())
+                )
+            } else if (pulseAlpha.value > 0.01f) {
                 drawRoundRect(
                     color = frameColor.copy(alpha = pulseAlpha.value * 0.28f),
                     topLeft = Offset(left, top),
@@ -179,13 +192,16 @@ fun RoiOverlay(
                 )
             }
 
-            // 3. Subtle full border + dashed horizontal drop-crossing reference line
+            // 3. Border + dashed horizontal drop-crossing reference line
             drawRoundRect(
-                color = frameColor.copy(alpha = 0.45f),
+                color = frameColor.copy(alpha = if (isLocked) 0.85f else 0.45f),
                 topLeft = Offset(left, top),
                 size = Size(width, height),
                 cornerRadius = CornerRadius(14.dp.toPx()),
-                style = Stroke(width = 1.5.dp.toPx())
+                style = Stroke(
+                    width = if (isLocked) 2.2.dp.toPx() else 1.5.dp.toPx(),
+                    pathEffect = if (isLocked) PathEffect.dashPathEffect(floatArrayOf(14f, 8f)) else null
+                )
             )
             drawLine(
                 color = frameColor.copy(alpha = 0.45f),
@@ -209,21 +225,28 @@ fun RoiOverlay(
             // Bottom-left
             drawLine(frameColor, Offset(left, bottom - bracketLen), Offset(left, bottom), strokeW, StrokeCap.Round)
             drawLine(frameColor, Offset(left, bottom), Offset(left + bracketLen, bottom), strokeW, StrokeCap.Round)
-            // Bottom-right resize handle
-            drawCircle(
-                color = frameColor,
-                radius = 9.dp.toPx(),
-                center = Offset(right, bottom)
-            )
-            drawCircle(
-                color = Color(0xFF070D14),
-                radius = 4.dp.toPx(),
-                center = Offset(right, bottom),
-                style = bracketStroke
-            )
 
-            // 5. Visual falling droplet in simulation mode
-            if (isSimulationMode) {
+            if (isLocked) {
+                // Bottom-right locked corner bracket instead of resize knob
+                drawLine(frameColor, Offset(right - bracketLen, bottom), Offset(right, bottom), strokeW, StrokeCap.Round)
+                drawLine(frameColor, Offset(right, bottom - bracketLen), Offset(right, bottom), strokeW, StrokeCap.Round)
+            } else {
+                // Bottom-right resize handle
+                drawCircle(
+                    color = frameColor,
+                    radius = 9.dp.toPx(),
+                    center = Offset(right, bottom)
+                )
+                drawCircle(
+                    color = Color(0xFF070D14),
+                    radius = 4.dp.toPx(),
+                    center = Offset(right, bottom),
+                    style = bracketStroke
+                )
+            }
+
+            // 5. Visual falling droplet in simulation mode (paused visually while shake-locked)
+            if (isSimulationMode && !isLocked) {
                 val dropX = left + width * 0.5f
                 val dropY = top + 16.dp.toPx() + simProgress * (height - 32.dp.toPx())
                 drawCircle(

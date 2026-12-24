@@ -50,6 +50,15 @@ class AlertController(context: Context) {
         }
     }
 
+    fun onShakeAutoLocked(config: DetectionConfig) {
+        if (!config.enableVibration) return
+        runCatching {
+            val v = vibrator ?: return
+            if (!v.hasVibrator()) return
+            v.vibrate(VibrationEffect.createOneShot(65, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
+    }
+
     private fun playTone(isUrgent: Boolean) {
         runCatching {
             if (toneGenerator == null) {

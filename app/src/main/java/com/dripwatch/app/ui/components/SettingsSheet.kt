@@ -152,7 +152,48 @@ fun SettingsBottomSheet(
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
-            // 5. Alerts
+            // 5. Shake Auto-Lock
+            ToggleRow(
+                title = "抖动自动锁定",
+                subtitle = "检测到手机晃动时自动锁定检测框与当前读数，防止误计数和误报警",
+                checked = config.enableShakeAutoLock,
+                onCheckedChange = { enabled -> onUpdateConfig { it.copy(enableShakeAutoLock = enabled) } }
+            )
+            if (config.enableShakeAutoLock) {
+                ToggleRow(
+                    title = "画面稳定后自动解锁",
+                    subtitle = "关闭后需在主界面点击“立即解锁”手动恢复监测",
+                    checked = config.shakeLockAutoUnlock,
+                    onCheckedChange = { auto -> onUpdateConfig { it.copy(shakeLockAutoUnlock = auto) } }
+                )
+                if (config.shakeLockAutoUnlock) {
+                    SectionTitle(
+                        text = String.format(
+                            java.util.Locale.US,
+                            "自动解锁稳定时长：%.1f 秒",
+                            config.shakeSettleSeconds
+                        )
+                    )
+                    Slider(
+                        value = config.shakeSettleSeconds,
+                        onValueChange = { sec ->
+                            val snapped = (sec * 2f).roundToInt() / 2f
+                            onUpdateConfig { it.copy(shakeSettleSeconds = snapped.coerceIn(1.0f, 5.0f)) }
+                        },
+                        valueRange = 1.0f..5.0f
+                    )
+                }
+                SectionTitle("抖动触发灵敏度：${(config.shakeSensitivity * 100).roundToInt()}%")
+                Slider(
+                    value = config.shakeSensitivity,
+                    onValueChange = { s -> onUpdateConfig { it.copy(shakeSensitivity = s) } },
+                    valueRange = 0.1f..0.95f
+                )
+            }
+
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+            // 6. Alerts
             ToggleRow(
                 title = "异常声音提示",
                 subtitle = "停滴、过快或过慢时发出提示音",
